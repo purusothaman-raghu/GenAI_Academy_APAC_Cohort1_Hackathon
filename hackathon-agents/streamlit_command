@@ -1,0 +1,5 @@
+export GOOGLE_GENAI_USE_VERTEXAI=true
+export GD_PROJECT_ID="my-project-indhu-492606"
+export GD_LOCATION="us-central1"
+
+streamlit run streamlit_app.py --server.enableCORS false --server.enableXsrfProtection false
