@@ -4,11 +4,14 @@ import sqlite3
 import pandas as pd
 import uuid
 from google.adk.runners import Runner
+from google.adk.sessions import DatabaseSessionService 
+from google.genai import types 
 
-# Import your working agents and session from your backend file
-from personal_assistant.agent import root_agent, session_service
+# Import your working agent
+from personal_assistant.agent import root_agent
 
-DB_PATH = "assistant.db"
+DB_PATH = "assistant.db" # Make sure this matches where your DB actually is
+SESSION_DB_URL = "sqlite+aiosqlite:///session.db"
 
 # --- Page Configuration ---
 st.set_page_config(page_title="AI Assistant", page_icon="🤖", layout="wide")
@@ -35,83 +38,87 @@ with st.sidebar:
     except Exception as e:
         st.warning("Database not initialized yet or table missing.")
 
-    # A button to manually refresh the sidebar if needed
     if st.button("🔄 Refresh Data"):
         st.rerun()
 
-# --- MAIN CHAT AREA ---
-# Initialize chat history
+# --- SESSION STATE (Fixes the Amnesia Bug) ---
 if "messages" not in st.session_state:
     st.session_state.messages = []
+    
+# Lock the session IDs in memory so they don't regenerate on every Streamlit rerun
+if "session_id" not in st.session_state:
+    random_id = uuid.uuid4().hex[:8]
+    st.session_state.session_id = f"sess_{random_id}"
+    st.session_state.user_id = f"user_{random_id}"
 
-# Display existing chat messages
+# --- MAIN CHAT AREA ---
 for message in st.session_state.messages:
     with st.chat_message(message["role"]):
         st.markdown(message["content"])
 
 # --- ASYNC WRAPPER FOR ADK ---
 async def get_agent_response(user_text: str) -> str:
-    """Runs the ADK agent asynchronously."""
+    """Runs the ADK agent asynchronously with proper session memory."""
     
-    # 1. Build the Runner
+    # 1. Initialize session service safely inside the function
+    session_service = DatabaseSessionService(db_url=SESSION_DB_URL)
+    
     runner = Runner(
         app_name="personal_assistant",
         agent=root_agent,
         session_service=session_service
     )
     
-    # 2. Package the text into ADK's expected format
-    from google.genai import types
     content_msg = types.Content(
         role="user", 
         parts=[types.Part(text=user_text)]
     )
     
-    # We will store the agent's final words here
-    final_reply = "No response generated."
-    
-    # 3. Loop through the event stream (Notice there is NO "response = ..." here)
-    random_id = uuid.uuid4().hex[:8]
-    u_id = f"user_{random_id}"
-    s_id = f"sess_{random_id}"
-    
-    # This creates the entry in the internal database so 'Session not found' disappears
-    await runner.session_service.create_session(app_name="personal_assistant",user_id=u_id, session_id=s_id)
+    # 2. Ensure the session exists in the DB so it doesn't throw a "Session Not Found" error
+    try:
+        await runner.session_service.get_session(
+            app_name="personal_assistant", 
+            session_id=st.session_state.session_id
+        )
+    except Exception:
+        await runner.session_service.create_session(
+            app_name="personal_assistant", 
+            user_id=st.session_state.user_id, 
+            session_id=st.session_state.session_id
+        )
 
+    final_reply = ""
+    
+    # 3. Stream the ADK response
     async for event in runner.run_async(
-        user_id=u_id,
-        session_id=s_id,
+        user_id=st.session_state.user_id,
+        session_id=st.session_state.session_id,
         new_message=content_msg
     ):
         try:
-            # Capture the text block emitted by the agent as it thinks
             if hasattr(event, 'content') and event.content:
-                final_reply = event.content.parts[0].text
+                # Append chunks instead of overwriting to capture the full stream if chunked
+                final_reply += event.content.parts[0].text
         except Exception:
-            pass # Ignore any empty thought bubbles
+            pass 
             
-    # Return our extracted string! (Do NOT use .text here)
-    return final_reply
+    return final_reply if final_reply else "I successfully executed the tool, but have no further text to display."
 
-
-# Chat input box
+# --- CHAT INPUT ---
 if prompt := st.chat_input("E.g., Schedule a meeting called 'Hackathon Sync' for 3 PM..."):
     
-    # Show user message
     st.session_state.messages.append({"role": "user", "content": prompt})
     with st.chat_message("user"):
         st.markdown(prompt)
 
-    # Call agent and show response
     with st.chat_message("assistant"):
         with st.spinner("🧠 Agents are thinking and updating databases..."):
             try:
-                # Run the ADK backend
                 agent_reply = asyncio.run(get_agent_response(prompt))
                 st.markdown(agent_reply)
                 st.session_state.messages.append({"role": "assistant", "content": agent_reply})
                 
-                # Refresh the UI to update the sidebar database tables instantly
+                # Refresh UI to instantly update the sidebar databases!
                 st.rerun() 
             except Exception as e:
                 st.error(f"Agent Error: {str(e)}")
